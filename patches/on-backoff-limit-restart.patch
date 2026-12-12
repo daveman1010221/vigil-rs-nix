@@ -1,0 +1,307 @@
+From d3bf427983a5b3dbff7d45cb398b0f9d52390424 Mon Sep 17 00:00:00 2001
+From: "David J. Shepard II" <daveman1010220@gmail.com>
+Date: Sat, 12 Dec 2026 08:32:21 -0500
+Subject: [PATCH] feat(vigild): on-backoff-limit: restart keeps restarting a
+ failing service at backoff-limit
+
+A service whose restart delay reaches backoff-limit is given up (state
+error) and stays down until `vigil services start`, as documented. Pebble
+instead keeps restarting it at that interval. Giving up suits a fault only
+a change can fix, but not one that time clears: a service that fails
+while a dependency is briefly away (an API server restarting, a pod it
+serves being deleted) is left down after the dependency comes back.
+
+A service can now choose: on-backoff-limit: error (the default,
+unchanged) gives it up; on-backoff-limit: restart goes on restarting it,
+the delay held at backoff-limit, for as long as it fails, reporting
+unhealthy (backoff) on every failure as before. A later layer overrides
+it like any other field.
+
+Tests: a failing service is given up once its delay reaches the limit by
+default; with on-backoff-limit: restart it is restarted many times past
+the limit and never reaches error; the key reads from a layer file, an
+unknown value is refused, and a later layer overrides it. The README's
+Pebble notes, the configuration guide and the lifecycle diagram say it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YEJZLmftGJbo1SpWBPENrf
+---
+ README.md                                     |  3 +-
+ crates/vigil-types/src/plan/mod.rs            |  4 +-
+ crates/vigil-types/src/plan/service/mod.rs    |  9 ++-
+ .../vigil-types/src/plan/service/options.rs   | 12 ++++
+ crates/vigil-types/src/plan/tests.rs          | 27 ++++++++
+ crates/vigild/src/service/actor/exit.rs       |  6 +-
+ crates/vigild/src/service/actor/tests.rs      | 66 ++++++++++++++++++-
+ docs/user-guide/configuration.md              |  3 +-
+ docs/user-guide/service-lifecycle.dot         |  4 +-
+ 9 files changed, 124 insertions(+), 10 deletions(-)
+
+diff --git a/README.md b/README.md
+index 74ee0c4..f6946a8 100644
+--- a/README.md
++++ b/README.md
+@@ -335,7 +335,8 @@ behave differently:
+ - Checks without `startup:` do not run in vigil-rs (Pebble starts them); set
+   `startup: enabled`.
+ - `backoff-limit` is where vigil-rs gives up (state `error`); Pebble keeps
+-  retrying at that interval.
++  retrying at that interval. Set `on-backoff-limit: restart` for Pebble's
++  behaviour.
+ - `requires` orders the start and stops the dependent when the dependency
+   stops; it does not start the dependency.
+ - Services get only `PATH`, `TZ`, `HOME`, `USER` and `LOGNAME` from vigild's
+diff --git a/crates/vigil-types/src/plan/mod.rs b/crates/vigil-types/src/plan/mod.rs
+index 16a47ed..ff73e1b 100644
+--- a/crates/vigil-types/src/plan/mod.rs
++++ b/crates/vigil-types/src/plan/mod.rs
+@@ -27,8 +27,8 @@ pub use self::check::{CheckConfig, CheckLevel, ExecCheck, HttpCheck, TcpCheck};
+ pub use self::identity::{BasicConfig, IdentityConfig, IdentityTls};
+ pub use self::layer::{Layer, Plan};
+ pub use self::service::{
+-    FileChangeAction, LogsForward, LogsMultiline, LogsPushFormat, MultilinePreset, OnExit,
+-    ReadyMode, ServiceConfig, ServiceType, Startup, WatchFiles,
++    FileChangeAction, LogsForward, LogsMultiline, LogsPushFormat, MultilinePreset, OnBackoffLimit,
++    OnExit, ReadyMode, ServiceConfig, ServiceType, Startup, WatchFiles,
+ };
+ pub use self::tls::{ProxyConfig, TlsConfig};
+ 
+diff --git a/crates/vigil-types/src/plan/service/mod.rs b/crates/vigil-types/src/plan/service/mod.rs
+index 0e8f911..b9e82a7 100644
+--- a/crates/vigil-types/src/plan/service/mod.rs
++++ b/crates/vigil-types/src/plan/service/mod.rs
+@@ -14,7 +14,9 @@ mod options;
+ mod watch_files;
+ 
+ pub use multiline::{LogsMultiline, MultilinePreset};
+-pub use options::{LogsForward, LogsPushFormat, OnExit, ReadyMode, ServiceType, Startup};
++pub use options::{
++    LogsForward, LogsPushFormat, OnBackoffLimit, OnExit, ReadyMode, ServiceType, Startup,
++};
+ pub use watch_files::{FileChangeAction, WatchFiles};
+ 
+ #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+@@ -136,6 +138,10 @@ pub struct ServiceConfig {
+     pub backoff_factor: Option<f64>,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub backoff_limit: Option<String>,
++    /// What happens once the restart delay has reached `backoff-limit`: `error` gives the service up (the
++    /// default), `restart` goes on restarting it every `backoff-limit`. Default: `error`.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub on_backoff_limit: Option<OnBackoffLimit>,
+     /// Controls how vigild handles stdout/stderr. Default: `enabled`.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub logs_forward: Option<LogsForward>,
+@@ -193,6 +199,7 @@ pub(super) fn merge_service(base: &mut ServiceConfig, overlay: &ServiceConfig) {
+             backoff_delay,
+             backoff_factor,
+             backoff_limit,
++            on_backoff_limit,
+             logs_forward,
+             logs_push_socket,
+             logs_push_addr,
+diff --git a/crates/vigil-types/src/plan/service/options.rs b/crates/vigil-types/src/plan/service/options.rs
+index 2e92da9..9c3c559 100644
+--- a/crates/vigil-types/src/plan/service/options.rs
++++ b/crates/vigil-types/src/plan/service/options.rs
+@@ -85,6 +85,18 @@ pub enum OnExit {
+     Ignore,
+ }
+ 
++/// What happens once a service's restart delay has reached its `backoff-limit` and it fails again.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
++#[serde(rename_all = "kebab-case")]
++pub enum OnBackoffLimit {
++    /// Give the service up: state `error`, an alert; `vigil services start` starts it again.
++    #[default]
++    Error,
++    /// Go on restarting it every `backoff-limit`, for as long as it fails, as Pebble does: a fault that time
++    /// clears (a dependency coming back) is recovered from without an operator.
++    Restart,
++}
++
+ impl OnExit {
+     /// The name in the layer files (`failure-shutdown`).
+     pub fn as_str(self) -> &'static str {
+diff --git a/crates/vigil-types/src/plan/tests.rs b/crates/vigil-types/src/plan/tests.rs
+index fcf8d8f..a0eefdb 100644
+--- a/crates/vigil-types/src/plan/tests.rs
++++ b/crates/vigil-types/src/plan/tests.rs
+@@ -66,6 +66,33 @@ fn overlay_none_field_does_not_clear_base() {
+     assert_eq!(plan.services["app"].user.as_deref(), Some("alice"));
+ }
+ 
++#[test]
++fn on_backoff_limit_reads_from_a_layer_file_and_a_later_layer_overrides_it() {
++    let read: ServiceConfig =
++        serde_yaml::from_str("command: /bin/app\non-backoff-limit: restart\n").unwrap();
++    assert_eq!(read.on_backoff_limit, Some(OnBackoffLimit::Restart));
++    assert!(serde_yaml::from_str::<ServiceConfig>("on-backoff-limit: forever\n").is_err());
++    let mut overlay = svc("/bin/app");
++    overlay.on_backoff_limit = Some(OnBackoffLimit::Error);
++    let plan = Plan::from_layers(vec![
++        layer([("app", read.clone())]),
++        layer([("app", overlay)]),
++    ]);
++    assert_eq!(
++        plan.services["app"].on_backoff_limit,
++        Some(OnBackoffLimit::Error)
++    );
++    let plan = Plan::from_layers(vec![
++        layer([("app", read)]),
++        layer([("app", svc("/bin/app"))]),
++    ]);
++    assert_eq!(
++        plan.services["app"].on_backoff_limit,
++        Some(OnBackoffLimit::Restart),
++        "kept when not set again"
++    );
++}
++
+ // --- merge: lists are union-merged, no duplicates ---
+ 
+ #[test]
+diff --git a/crates/vigild/src/service/actor/exit.rs b/crates/vigild/src/service/actor/exit.rs
+index d4e9050..20ee8b1 100644
+--- a/crates/vigild/src/service/actor/exit.rs
++++ b/crates/vigild/src/service/actor/exit.rs
+@@ -5,7 +5,7 @@
+ 
+ use tokio::time::Instant;
+ use tracing::{error, info};
+-use vigil_types::plan::OnExit;
++use vigil_types::plan::{OnBackoffLimit, OnExit};
+ 
+ use crate::state::ServiceState;
+ 
+@@ -126,7 +126,9 @@ impl Actor {
+                     .await;
+             }
+             Some(OnExit::Restart) => {
+-                if self.backoff_limit_exceeded() {
++                let give_up =
++                    self.config.on_backoff_limit.unwrap_or_default() == OnBackoffLimit::Error;
++                if give_up && self.backoff_limit_exceeded() {
+                     error!(service = %self.name, "backoff limit exceeded, giving up");
+                     self.report_unhealthy(
+                         "error",
+diff --git a/crates/vigild/src/service/actor/tests.rs b/crates/vigild/src/service/actor/tests.rs
+index ef03cc6..8596b44 100644
+--- a/crates/vigild/src/service/actor/tests.rs
++++ b/crates/vigild/src/service/actor/tests.rs
+@@ -4,7 +4,7 @@
+ use nix::sys::signal::Signal;
+ use std::time::Duration;
+ use tokio::sync::mpsc;
+-use vigil_types::plan::{ReadyMode, ServiceConfig};
++use vigil_types::plan::{OnBackoffLimit, OnExit, ReadyMode, ServiceConfig};
+ use vigil_types::signal::StopSignal;
+ 
+ use super::*;
+@@ -1958,3 +1958,67 @@ async fn oneshot_jobs_are_not_watched() {
+     assert!(actor.watch.is_none(), "every run reads its files anew");
+     actor.cleanup().await;
+ }
++
++// -----------------------------------------------------------------------
++// The backoff limit: give up (the default), or go on restarting at it
++// -----------------------------------------------------------------------
++
++/// A service that always fails, restarted with delays of 10ms up to a 40ms limit; the states it passes through in
++/// `window`, in order.
++async fn states_of_a_failing_service(
++    on_backoff_limit: Option<OnBackoffLimit>,
++    window: Duration,
++) -> Vec<ServiceState> {
++    let config = ServiceConfig {
++        command: Some("/bin/sh -c 'exit 1'".into()),
++        on_failure: Some(OnExit::Restart),
++        backoff_delay: Some("10ms".into()),
++        backoff_factor: Some(2.0),
++        backoff_limit: Some("40ms".into()),
++        on_backoff_limit,
++        ..Default::default()
++    };
++    let (event_tx, mut event_rx) = mpsc::channel(1024);
++    let (tx, rx) = mpsc::channel(32);
++    tokio::spawn(run(
++        "svc".into(),
++        config,
++        rx,
++        test_ctx(event_tx, LogStore::new(100, 64), MetricsStore::new()),
++    ));
++    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
++    tx.send(Cmd::Start(reply_tx)).await.unwrap();
++    let _ = reply_rx.await.unwrap();
++    let mut states = Vec::new();
++    let deadline = tokio::time::Instant::now() + window;
++    while let Ok(Some(event)) = tokio::time::timeout_at(deadline, event_rx.recv()).await {
++        if let EventKind::StateChanged { new_state } = event.kind {
++            states.push(new_state);
++            if new_state == ServiceState::Error {
++                break;
++            }
++        }
++    }
++    shutdown(tx).await;
++    states
++}
++
++#[tokio::test]
++async fn a_failing_service_is_given_up_once_its_delay_reaches_the_backoff_limit_by_default() {
++    let states = states_of_a_failing_service(None, Duration::from_secs(5)).await;
++    assert_eq!(states.last(), Some(&ServiceState::Error), "{states:?}");
++}
++
++#[tokio::test]
++async fn with_on_backoff_limit_restart_a_failing_service_is_restarted_at_the_limit_for_good() {
++    let states =
++        states_of_a_failing_service(Some(OnBackoffLimit::Restart), Duration::from_millis(1500))
++            .await;
++    assert!(!states.contains(&ServiceState::Error), "{states:?}");
++    let restarts = states
++        .iter()
++        .filter(|s| **s == ServiceState::Backoff)
++        .count();
++    // The default gives up after four restarts (10, 20, 40ms); here, a 1.5s window holds many more.
++    assert!(restarts > 10, "only {restarts} restarts: {states:?}");
++}
+diff --git a/docs/user-guide/configuration.md b/docs/user-guide/configuration.md
+index c795a39..6bbde61 100644
+--- a/docs/user-guide/configuration.md
++++ b/docs/user-guide/configuration.md
+@@ -150,7 +150,8 @@ services:
+     # --- Restart backoff ---
+     backoff-delay: 500ms               # delay before the first restart (default: 500ms)
+     backoff-factor: 2.0                # multiply the delay by this after each restart
+-    backoff-limit: 30s                 # largest delay; reaching it means giving up (default: 30s)
++    backoff-limit: 30s                 # largest delay (default: 30s)
++    on-backoff-limit: error            # at the largest delay: error gives up (default), restart goes on restarting
+ 
+     # --- Logging ---
+     logs-forward: enabled              # enabled (default) | disabled | passthrough
+diff --git a/docs/user-guide/service-lifecycle.dot b/docs/user-guide/service-lifecycle.dot
+index a70b68b..f27500a 100644
+--- a/docs/user-guide/service-lifecycle.dot
++++ b/docs/user-guide/service-lifecycle.dot
+@@ -118,7 +118,7 @@ digraph service_lifecycle {
+                   label = "ignore\ninactive; a oneshot\nafter success: done"];
+         { rank = same; p_shutdown; p_restart; p_ignore; }
+ 
+-        q_limit [shape = diamond, label = "delay reached\nbackoff-limit (30s)?"];
++        q_limit [shape = diamond, label = "delay reached\nbackoff-limit (30s),\non-backoff-limit: error\n(the default)?"];
+         backoff [fillcolor = "#fde68a", penwidth = 2,
+                  label = "backoff\nwait the delay, then start again (1.);\ndelay: backoff-delay (500ms),\nx backoff-factor (2) per restart in a row"];
+         error [fillcolor = "#fca5a5", penwidth = 2,
+@@ -126,7 +126,7 @@ digraph service_lifecycle {
+         { rank = same; backoff; error; }
+ 
+         p_restart -> q_limit;
+-        q_limit -> backoff [label = "no"];
++        q_limit -> backoff [label = "no (restart: delay\nstays at the limit)"];
+         q_limit -> error [label = "yes"];
+     }
+ 
+-- 
+2.55.0
+
